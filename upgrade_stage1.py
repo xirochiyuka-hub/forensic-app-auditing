@@ -1,15 +1,11 @@
 #!/usr/bin/env python3
-"""Self-contained Stage 1 upgrade for an existing FastAPI/Playwright audit.
+"""Idempotent Stage 1 checks 21–26 upgrade for the existing FastAPI/Playwright audit.
 
-Run beside main.py:
+Run from the directory containing main.py:
     python upgrade_stage1.py
 
-Or pass an explicit path:
-    python upgrade_stage1.py /path/to/main.py
-
-The patch embeds and installs its own four evidence helpers. It does not rely on
-collect_stage1_channel_evidence or any pre-existing Stage 1 helper. It creates a
-backup and replaces main.py only after AST parsing and bytecode compilation pass.
+The script preserves the existing audit and writes main.py only after the patched
+source passes Python compilation. A backup is created as main.py.stage1-backup.
 """
 from __future__ import annotations
 
@@ -22,9 +18,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-PATCH_MARKER = "# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26"
+MARKER = "# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26"
 
-TRANSLATIONS = {
+CHECK_TRANSLATIONS = {
     "en": ["Search and AI discovery indexing", "AI shopping product details", "Social posting consistency", "Email domain protection", "Partner and affiliate channel", "Mobile and QR landing readiness"],
     "nb": ["Synlighet i søk og AI", "Produktinformasjon for AI-shopping", "Jevnlig aktivitet i sosiale medier", "Beskyttelse av e-postdomenet", "Partner- og affiliatekanal", "Mobil- og QR-landingsside"],
     "zh": ["搜索与人工智能发现", "人工智能购物产品信息", "社交媒体持续更新", "电子邮件域名保护", "合作伙伴与推广渠道", "手机与二维码落地体验"],
@@ -42,7 +38,7 @@ TRANSLATIONS = {
     "pl": ["Widoczność w wyszukiwarkach i AI", "Dane produktów dla zakupów przez AI", "Regularna aktywność w mediach społecznościowych", "Ochrona domeny poczty", "Kanał partnerów i afiliantów", "Strona mobilna i kody QR"],
 }
 
-NARRATION_OPENERS = {
+OPENERS = {
     21: "For people trying to find the store online, the search results show: ",
     22: "When shopping assistants read the product page, the important detail is: ",
     23: "A quick look at the linked social pages shows this about recent activity: ",
@@ -51,263 +47,241 @@ NARRATION_OPENERS = {
     26: "For someone opening a phone link or scanning a package code, the result is: ",
 }
 
-HELPERS_SOURCE = r'''
-
-def _stage1_as_dict(value):
-    return value if isinstance(value, dict) else {}
-
-
-def _stage1_as_list(value):
-    return value if isinstance(value, list) else []
-
-
-def _stage1_domain(t):
-    from urllib.parse import urlparse
-    raw = str(t.get("host") or t.get("domain") or "")
-    if not raw:
-        raw = urlparse(str(t.get("origin") or t.get("store_url") or "")).hostname or ""
-    return raw.strip().lower().removeprefix("www.").strip(".")
-
-
+# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26
+HELPERS_SOURCE = r"""
 async def collect_dns_authentication(t: dict) -> None:
-    """Check the store domain's public email safeguards without blocking the audit."""
+    # Check public SPF and DMARC TXT records using Google DNS-over-HTTPS.
     import httpx
-    domain = _stage1_domain(t)
-    existing = _stage1_as_dict(t.get("dns_authentication"))
-    if existing.get("lookup_complete") is True and "both_present" in existing:
-        return
-    result = {"spf_present": False, "dmarc_present": False, "both_present": False,
-              "lookup_complete": False, "spf_record_count": 0, "dmarc_record_count": 0}
-    if not domain:
+    from urllib.parse import urlparse
+    host = str(t.get("host") or urlparse(str(t.get("store_url") or t.get("origin") or "")).hostname or "").lower()
+    host = host.removeprefix("www.").strip(".")
+    result = {"domain": host, "spf_present": False, "dmarc_present": False,
+              "both_present": False, "lookup_complete": False, "spf_records": [], "dmarc_records": []}
+    if not host:
         result["error"] = "domain_unavailable"
         t["dns_authentication"] = result
         return
-    errors = {}
-    try:
-        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True,
-                                     headers={"Accept": "application/dns-json"}) as client:
-            for label, query_name in (("spf", domain), ("dmarc", "_dmarc." + domain)):
-                try:
-                    response = await client.get("https://dns.google/resolve",
-                                                params={"name": query_name, "type": "TXT"})
-                    response.raise_for_status()
-                    payload = response.json() if response.content else {}
-                    answers = [str(_stage1_as_dict(row).get("data", "")).strip('"')
-                               for row in _stage1_as_list(_stage1_as_dict(payload).get("Answer"))]
-                    if label == "spf":
-                        matches = [row for row in answers if "v=spf1" in row.lower()]
-                        result["spf_present"] = bool(matches)
-                        result["spf_record_count"] = len(matches)
-                    else:
-                        matches = [row for row in answers if "v=dmarc1" in row.lower()]
-                        result["dmarc_present"] = bool(matches)
-                        result["dmarc_record_count"] = len(matches)
-                except Exception as exc:
-                    errors[label] = type(exc).__name__
-    except Exception as exc:
-        errors["client"] = type(exc).__name__
-    result["lookup_complete"] = not bool(errors)
+    async with httpx.AsyncClient(timeout=7.0, follow_redirects=True,
+                                 headers={"Accept": "application/dns-json"}) as client:
+        async def lookup(name: str) -> list[str]:
+            response = await client.get("https://dns.google/resolve", params={"name": name, "type": "TXT"})
+            response.raise_for_status()
+            payload = response.json()
+            return [str(row.get("data", "")).strip('"') for row in payload.get("Answer", [])
+                    if int(row.get("type", 0) or 0) == 16]
+        try:
+            spf, dmarc = await __import__("asyncio").gather(lookup(host), lookup("_dmarc." + host))
+            result.update(spf_records=spf, dmarc_records=dmarc,
+                          spf_present=any(x.lower().startswith("v=spf1") for x in spf),
+                          dmarc_present=any(x.lower().startswith("v=dmarc1") for x in dmarc),
+                          lookup_complete=True)
+        except Exception as exc:
+            result["error"] = type(exc).__name__
     result["both_present"] = bool(result["spf_present"] and result["dmarc_present"])
-    if errors:
-        result["lookup_errors"] = errors
     t["dns_authentication"] = result
 
 
 def parse_jsonld_product_schema(t: dict) -> dict:
-    """Read product information from the product page's captured public page data.
-
-    Accepts either the full telemetry dictionary or a single page-data dictionary
-    so older collection code that passed pages['product'] remains compatible.
-    """
+    # Parse Product/Offer JSON-LD captured from the product page.
     import json
-    telemetry = isinstance(t, dict) and isinstance(t.get("pages"), dict)
-    page_data = _stage1_as_dict(_stage1_as_dict(t.get("pages")).get("product")) if telemetry else _stage1_as_dict(t)
-    raw_blocks = _stage1_as_list(page_data.get("json_ld") or page_data.get("jsonld") or page_data.get("structured_data_raw"))
-    roots, parse_errors = [], 0
-    for raw in raw_blocks:
-        try:
-            roots.append(json.loads(raw) if isinstance(raw, str) else raw)
-        except Exception:
-            parse_errors += 1
+    pages = t.get("pages") if isinstance(t.get("pages"), dict) else {}
+    product_page = pages.get("product") if isinstance(pages.get("product"), dict) else (t if "json_ld" in t else {})
+    raw_blocks = (product_page.get("json_ld") or product_page.get("jsonld") or
+                  product_page.get("structured_data") or t.get("product_schema_source") or [])
+    if isinstance(raw_blocks, str):
+        raw_blocks = [raw_blocks]
+    if isinstance(raw_blocks, dict):
+        raw_blocks = [raw_blocks]
     nodes = []
-
-    def walk(node):
-        if isinstance(node, list):
-            for child in node:
-                walk(child)
-        elif isinstance(node, dict):
-            nodes.append(node)
-            for value in node.values():
-                if isinstance(value, (dict, list)):
-                    walk(value)
-
-    for root in roots:
-        walk(root)
-
-    products = []
+    def walk(value):
+        if isinstance(value, list):
+            for item in value: walk(item)
+        elif isinstance(value, dict):
+            nodes.append(value)
+            for key, item in value.items():
+                if key in ("@graph", "mainEntity", "itemListElement") or isinstance(item, (dict, list)):
+                    walk(item)
+    for block in raw_blocks if isinstance(raw_blocks, list) else []:
+        try:
+            walk(json.loads(block) if isinstance(block, str) else block)
+        except Exception:
+            continue
+    product = None
+    offer = None
     for node in nodes:
         raw_type = node.get("@type", [])
-        types = raw_type if isinstance(raw_type, list) else [raw_type]
-        normalized = {str(item).lower().rstrip("/").split("/")[-1] for item in types}
-        if "product" in normalized:
-            products.append(node)
-
-    offers, price_present = [], False
-    for product in products:
-        raw_offers = product.get("offers")
-        offer_rows = raw_offers if isinstance(raw_offers, list) else [raw_offers]
-        for offer in offer_rows:
-            if isinstance(offer, dict):
-                offers.append(offer)
-                if offer.get("price") not in (None, "") or offer.get("lowPrice") not in (None, ""):
-                    price_present = True
-        if product.get("price") not in (None, ""):
-            price_present = True
-
-    summary = {"product_found": bool(products), "offer_found": bool(offers),
-               "price_present": price_present, "parse_errors": parse_errors,
-               "script_count": len(raw_blocks),
-               "complete_for_shopping": bool(products and offers and price_present)}
-    if telemetry:
-        t["structured_data"] = summary
-    return summary
+        types = [str(x).lower().split("/")[-1] for x in (raw_type if isinstance(raw_type, list) else [raw_type])]
+        if "product" in types:
+            product = node
+            offers = node.get("offers")
+            offers = offers if isinstance(offers, list) else [offers]
+            offer = next((x for x in offers if isinstance(x, dict)), None)
+            if offer:
+                break
+    price_present = bool(offer and (offer.get("price") is not None or offer.get("lowPrice") is not None))
+    availability_present = bool(offer and offer.get("availability"))
+    result = {"product_found": product is not None, "offer_found": offer is not None,
+              "price_present": price_present, "availability_present": availability_present,
+              "aggregate_rating_present": bool(product and isinstance(product.get("aggregateRating"), dict)),
+              "complete_for_shopping": bool(product is not None and offer is not None and price_present and availability_present),
+              "product_name": (product or {}).get("name"),
+              "price": (offer or {}).get("price", (offer or {}).get("lowPrice")),
+              "currency": (offer or {}).get("priceCurrency"),
+              "source_url": product_page.get("url") or t.get("product_url"),
+              "parse_errors": 0, "script_count": len(raw_blocks) if isinstance(raw_blocks, list) else 0}
+    t["structured_data"] = result
+    return result
 
 
 def summarize_social_activity(t: dict) -> dict:
-    """Find linked public profiles whose latest visible post is at least 90 days old."""
-    from datetime import datetime, timedelta, timezone
+    # Summarize visible social profile excerpts; do not infer hidden post dates.
+    import re
+    from datetime import datetime, timezone, timedelta
+    profiles = t.get("social_profiles") or t.get("social_linked_profiles") or []
+    if isinstance(profiles, dict): profiles = list(profiles.values())
     now = datetime.now(timezone.utc)
-    dated, undated, dormant = [], [], []
-    profiles = _stage1_as_list(t.get("social_profiles"))
-    unit_days = {"second": 1/86400, "seconds": 1/86400, "minute": 1/1440,
-                 "minutes": 1/1440, "hour": 1/24, "hours": 1/24,
-                 "day": 1, "days": 1, "week": 7, "weeks": 7,
-                 "month": 30, "months": 30, "year": 365, "years": 365}
-    for profile in profiles:
-        if not isinstance(profile, dict):
-            continue
-        excerpt = " ".join(str(profile.get(key) or "") for key in
-                           ("text_excerpt", "text", "visible_text", "caption_excerpt"))
-        date_values = []
-        for raw_item in _stage1_as_list(profile.get("post_dates")):
-            if isinstance(raw_item, dict):
-                raw = " ".join(str(raw_item.get(key) or "") for key in
-                               ("datetime", "title", "text"))
-            else:
-                raw = str(raw_item)
-            date_values.append(raw)
-        date_values.append(excerpt)
-        dates = []
-        for raw in date_values:
-            for match in re.finditer(
-                    r"\b(\d+)\s*(seconds?|minutes?|hours?|days?|weeks?|months?|years?)\s*ago\b",
-                    raw, re.I):
-                amount, unit = int(match.group(1)), match.group(2).lower()
-                dates.append(now - timedelta(days=amount * unit_days.get(unit, 0)))
-            for match in re.finditer(r"\b(2023|2024|2025)\b", raw):
-                dates.append(datetime(int(match.group(1)), 1, 1, tzinfo=timezone.utc))
-            for match in re.finditer(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", raw):
-                try:
-                    dates.append(datetime(int(match.group(1)), int(match.group(2)),
-                                          int(match.group(3)), tzinfo=timezone.utc))
-                except ValueError:
-                    pass
-
-        url = str(profile.get("url") or profile.get("profile_url") or profile.get("final_url") or "")
-        if dates:
-            latest = max(dates)
-            age = max(0, (now - latest).days)
-            row = {"profile": url, "url": url, "latest_visible_post": latest.isoformat(),
-                   "days_since_post": age, "dormant_over_90_days": age >= 90}
-            dated.append(row)
-            profile["dormant_account"] = age >= 90
-            if age >= 90:
-                dormant.append(row)
+    dormant, dated = [], []
+    for profile in profiles if isinstance(profiles, list) else []:
+        if not isinstance(profile, dict): continue
+        excerpt = " ".join(str(profile.get(k) or "") for k in
+                           ("text_excerpt", "text", "description", "last_post", "date_excerpt"))
+        age_days = None
+        match = re.search(r"(\d+)\s*(minute|hour|day|week|month|year)s?\s+ago", excerpt, re.I)
+        if match:
+            amount, unit = int(match.group(1)), match.group(2).lower()
+            factors = {"minute": 1/1440, "hour": 1/24, "day": 1, "week": 7, "month": 30, "year": 365}
+            age_days = int(amount * factors[unit])
         else:
-            profile["dormant_account"] = False
-            undated.append({"profile": url, "url": url, "activity_verifiable": False})
-
-    summary = {"dated_profiles": dated, "undated_profiles": undated,
-               "dormant_profiles": dormant, "activity_verifiable": bool(dated)}
-    t["social_activity"] = summary
-    return summary
+            year = re.search(r"\b(2023|2024|2025)\b", excerpt)
+            if year:
+                age_days = (now - datetime(int(year.group(1)), 1, 1, tzinfo=timezone.utc)).days
+        if age_days is not None:
+            row = {"profile": profile.get("url") or profile.get("profile_url"),
+                   "days_since_post": age_days, "dormant_over_90_days": age_days >= 90}
+            dated.append(row)
+            profile["dormant_account"] = age_days >= 90
+            if age_days >= 90: dormant.append(row)
+    undated = [{"profile": x.get("url") or x.get("profile_url"), "activity_verifiable": False}
+               for x in profiles if isinstance(x, dict) and not x.get("dormant_account") and
+               not any(row.get("profile") == (x.get("url") or x.get("profile_url")) for row in dated)] if isinstance(profiles, list) else []
+    result = {"profiles_checked": len(profiles) if isinstance(profiles, list) else 0,
+              "dated_profiles": dated, "undated_profiles": undated, "dormant_profiles": dormant,
+              "dormant_count": len(dormant), "date_visibility_limited": len(dated) == 0,
+              "activity_verifiable": bool(dated)}
+    t["social_activity"] = result
+    return result
 
 
 async def collect_partner_and_qr_readiness(t: dict) -> dict:
-    """Find public partner routes and verify the store's secure phone landing."""
+    # Find partner routes and measure HTTP-to-HTTPS and mobile-layout readiness.
     import httpx
     from urllib.parse import urljoin, urlparse
-    domain = _stage1_domain(t)
-    existing_partner = _stage1_as_dict(t.get("partner_program"))
-    existing_mobile = _stage1_as_dict(t.get("mobile_qr_readiness"))
-    if existing_partner and existing_mobile and "redirect_tests" in existing_mobile:
-        return {"partner_program": existing_partner, "mobile_qr_readiness": existing_mobile}
+    pages = t.get("pages") if isinstance(t.get("pages"), dict) else {}
+    links, seen = [], set()
+    keywords = ("affiliate", "partner", "ambassador", "wholesale", "creator", "collab", "influencer")
+    for page in pages.values():
+        if not isinstance(page, dict): continue
+        for item in page.get("links", []) or []:
+            if isinstance(item, str): href, label = item, item
+            elif isinstance(item, dict): href, label = str(item.get("href") or item.get("url") or ""), str(item.get("text") or item.get("label") or "")
+            else: continue
+            target = urljoin(str(t.get("store_url") or t.get("origin") or ""), href)
+            if target and target not in seen and any(k in (target + " " + label).lower() for k in keywords):
+                seen.add(target); links.append({"url": target, "label": label})
+    domain = str(t.get("host") or urlparse(str(t.get("store_url") or "")).hostname or "")
+    redirect = {"tested": False, "clean_https_store_destination": False}
+    try:
+        async with httpx.AsyncClient(follow_redirects=True, timeout=8.0) as client:
+            response = await client.get("http://" + domain)
+            final = str(response.url)
+            redirect = {"tested": True, "status_code": response.status_code,
+                        "final_url": final,
+                        "clean_https_store_destination": urlparse(final).scheme == "https" and
+                        (urlparse(final).hostname or "").lower().removeprefix("www.") == domain.lower().removeprefix("www.")}
+    except Exception as exc:
+        redirect["error"] = type(exc).__name__
+    mobile = t.get("mobile") if isinstance(t.get("mobile"), dict) else {}
+    overflow = mobile.get("overflow")
+    mobile_tested = mobile.get("tested") is True or overflow is not None
+    ready = bool(redirect.get("clean_https_store_destination") and mobile_tested and overflow is False)
+    result = {"partner_routes": links, "missing": not bool(links),
+              "proof_url": (links[0]["url"] if links else t.get("store_url")),
+              "redirect_tests": [redirect], "mobile_overflow": overflow is True,
+              "mobile_tested": mobile_tested, "ready": ready}
+    t["partner_program"] = {"missing": not bool(links), "routes": links,
+                            "program_visible": bool(links),
+                            "proof_url": result["proof_url"]}
+    t["mobile_qr_readiness"] = result
+    return result
+"""
 
-    origin = str(t.get("origin") or ("https://" + domain if domain else ""))
-    needles = ("/affiliate", "/affiliates", "/partners", "/ambassador", "/wholesale")
-    found = []
-    pages = _stage1_as_dict(t.get("pages"))
-    for page_name in ("homepage", "collection", "product"):
-        page_data = _stage1_as_dict(pages.get(page_name))
-        base = str(page_data.get("url") or origin)
-        links = (_stage1_as_list(page_data.get("links")) +
-                 _stage1_as_list(page_data.get("internal_links")))
-        for link in links:
-            href = str(link.get("url") or link.get("href") or "") if isinstance(link, dict) else str(link)
-            if not href:
-                continue
-            absolute = urljoin(base, href)
-            parsed = urlparse(absolute)
-            link_domain = (parsed.hostname or "").lower().removeprefix("www.")
-            if link_domain == domain and any(term in parsed.path.lower() for term in needles):
-                found.append(absolute)
 
-    for link in _stage1_as_list(t.get("internal_links")):
-        href = str(link.get("url") or link.get("href") or "") if isinstance(link, dict) else str(link)
-        if href:
-            absolute = urljoin(origin, href)
-            parsed = urlparse(absolute)
-            if ((parsed.hostname or "").lower().removeprefix("www.") == domain and
-                    any(term in parsed.path.lower() for term in needles)):
-                found.append(absolute)
+def _upsert_helpers(source: str) -> str:
+    # Place the four self-contained helpers immediately above collect_secondary.
+    helper_source = HELPERS_SOURCE.split("\n", 1)[1].rsplit(chr(34) * 3, 1)[0].strip() + "\n"
+    helper_tree = ast.parse(helper_source)
+    helper_names = {node.name for node in helper_tree.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
 
-    found = list(dict.fromkeys(found))
-    partner = {"program_visible": bool(found), "missing": not bool(found),
-               "links_found": found, "matching_links": found,
-               "proof_url": found[0] if found else (origin or str(t.get("store_url") or "")}
-    t["partner_program"] = partner
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    offsets = []
+    total = 0
+    for line in lines:
+        offsets.append(total)
+        total += len(line)
 
-    mobile = _stage1_as_dict(t.get("mobile"))
-    overflow = mobile.get("overflow") is True
-    requested = "http://" + domain if domain else ""
-    redirect = {"requested_url": requested, "final_url": "", "status": None,
-                "clean_https_store_destination": False, "error": None}
-    if requested:
-        try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True,
-                                         headers={"User-Agent": "Mozilla/5.0"}) as client:
-                response = await client.get(requested)
-                final_url = str(response.url)
-                final = urlparse(final_url)
-                final_domain = (final.hostname or "").lower().removeprefix("www.")
-                redirect.update({"final_url": final_url, "status": response.status_code,
-                                 "redirect_count": len(response.history),
-                                 "clean_https_store_destination": (
-                                     response.status_code == 200 and final.scheme == "https"
-                                     and final_domain == domain)})
-        except Exception as exc:
-            redirect["error"] = type(exc).__name__
+    # Remove old top-level copies so there is exactly one definition of each helper.
+    removals = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in helper_names:
+            first_line = min([node.lineno] + [decorator.lineno for decorator in node.decorator_list])
+            begin = offsets[first_line - 1]
+            finish = offsets[node.end_lineno - 1] + len(lines[node.end_lineno - 1])
+            removals.append((begin, finish))
 
-    qr = {"redirect_tests": [redirect] if requested else [],
-          "redirects_clean": bool(requested and redirect["clean_https_store_destination"]),
-          "mobile_tested": mobile.get("tested") is True or mobile.get("overflow") is not None,
-          "mobile_overflow": overflow, "mobile_viewport": mobile.get("viewport", "375x812"),
-          "ready": bool(redirect["clean_https_store_destination"]
-                        and mobile.get("overflow") is not None and not overflow),
-          "proof_url": str(t.get("store_url") or origin or "")}
-    t["mobile_qr_readiness"] = qr
-    return {"partner_program": partner, "mobile_qr_readiness": qr}
-'''
+    for begin, finish in sorted(removals, reverse=True):
+        source = source[:begin] + source[finish:]
+
+    tree = ast.parse(source)
+    secondary = next((node for node in tree.body
+                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      and node.name == "collect_secondary"), None)
+    if secondary is None:
+        raise RuntimeError("collect_secondary not found")
+
+    lines = source.splitlines(keepends=True)
+    insert_at = sum(len(line) for line in lines[:secondary.lineno - 1])
+    payload = helper_source.rstrip() + "\n\n\n"
+    source = source[:insert_at] + payload + source[insert_at:]
+
+    tree = ast.parse(source)
+    secondary = next(node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "collect_secondary")
+    lines = source.splitlines(keepends=True)
+    begin = sum(len(line) for line in lines[:secondary.lineno - 1])
+    finish = sum(len(line) for line in lines[:secondary.end_lineno])
+    block = source[begin:finish]
+    if "# SELF_CONTAINED_STAGE1_HELPER_CALLS" not in block:
+        calls = (
+            "    await collect_ad_and_search_evidence(t)\n"
+            "    # SELF_CONTAINED_STAGE1_HELPER_CALLS\n"
+            "    t['site_indexing_search'] = await discover_search(t, f\"site:{t['host']}\")\n"
+            "    await collect_dns_authentication(t)\n"
+            "    parse_jsonld_product_schema(t)\n"
+            "    summarize_social_activity(t)\n"
+            "    await collect_partner_and_qr_readiness(t)\n"
+        )
+        block = block.replace("    await collect_ad_and_search_evidence(t)\n", calls, 1)
+        source = source[:begin] + block + source[finish:]
+
+    if "# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26" not in source:
+        source = source.replace(
+            "from __future__ import annotations\n",
+            "from __future__ import annotations\n\n# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26\n",
+            1,
+        )
+    return source
+
 
 
 def _line_offsets(source: str) -> list[int]:
@@ -319,240 +293,122 @@ def _line_offsets(source: str) -> list[int]:
 
 
 def _node_offset(source: str, node: ast.AST, end: bool = False) -> int:
-    lines = source.splitlines(keepends=True)
     offsets = _line_offsets(source)
     line = getattr(node, "end_lineno" if end else "lineno")
     col = getattr(node, "end_col_offset" if end else "col_offset")
-    char_col = len(lines[line - 1].encode("utf-8")[:col].decode("utf-8", errors="ignore"))
+    # CPython AST columns are UTF-8 byte offsets; convert to Python character offsets.
+    line_text = source.splitlines(keepends=True)[line - 1]
+    char_col = len(line_text.encode("utf-8")[:col].decode("utf-8", errors="ignore"))
     return offsets[line - 1] + char_col
 
 
-def _top_function(tree: ast.Module, name: str):
-    return next((node for node in tree.body
-                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name), None)
-
-
-def _top_assignment(tree: ast.Module, name: str):
-    return next((node for node in tree.body if isinstance(node, ast.Assign)
-                 and any(isinstance(target, ast.Name) and target.id == name for target in node.targets)), None)
-
-
-def _upsert_function(source: str, name: str, function_source: str) -> str:
-    tree = ast.parse(source)
-    existing = _top_function(tree, name)
-    rendered = function_source.strip("\n") + "\n\n"
-    if existing is None:
-        anchor = _top_function(tree, "collect_secondary")
-        if anchor is None:
-            raise RuntimeError("Could not locate collect_secondary for helper insertion")
-        position = _node_offset(source, anchor)
-        return source[:position] + rendered + source[position:]
-    start, end = _node_offset(source, existing), _node_offset(source, existing, end=True)
-    if end < len(source) and source[end:end + 1] == "\n":
-        end += 1
-    return source[:start] + rendered + source[end:]
-
-
-def _upsert_helpers(source: str) -> str:
-    helper_tree = ast.parse(HELPERS_SOURCE)
-    for node in helper_tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            start = _node_offset(HELPERS_SOURCE, node)
-            end = _node_offset(HELPERS_SOURCE, node, end=True)
-            source = _upsert_function(source, node.name, HELPERS_SOURCE[start:end])
-    return source
+def _find_assignment(tree: ast.Module, name: str) -> ast.Assign:
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(x, ast.Name) and x.id == name for x in node.targets):
+            return node
+    raise RuntimeError(f"Could not find top-level {name} assignment in main.py")
 
 
 def _add_dict_entries(source: str, name: str, entries: dict) -> str:
     tree = ast.parse(source)
-    assignment = _top_assignment(tree, name)
-    if assignment is None or not isinstance(assignment.value, ast.Dict):
-        raise RuntimeError(f"Could not locate dictionary {name}")
-    present = set()
-    for key in assignment.value.keys:
+    assignment = _find_assignment(tree, name)
+    if not isinstance(assignment.value, ast.Dict):
+        raise RuntimeError(f"{name} is not a dictionary")
+    existing = {}
+    for key_node, value_node in zip(assignment.value.keys, assignment.value.values):
         try:
-            present.add(ast.literal_eval(key))
+            existing[ast.literal_eval(key_node)] = ast.literal_eval(value_node)
         except Exception:
-            pass
-    missing = {key: value for key, value in entries.items() if key not in present}
+            continue
+    missing = {k: v for k, v in entries.items() if k not in existing}
     if not missing:
         return source
     close = _node_offset(source, assignment.value, end=True) - 1
-    addition = "\n" + "\n".join(f"    {key!r}: {value!r}," for key, value in missing.items()) + "\n"
-    return source[:close] + addition + source[close:]
+    rendered = "\n" + "\n".join(f"    {key!r}: {value!r}," for key, value in missing.items()) + "\n"
+    return source[:close] + rendered + source[close:]
 
 
-def _add_local_translations(source: str) -> str:
+def _add_check_local(source: str) -> str:
     tree = ast.parse(source)
-    assignment = _top_assignment(tree, "CHECK_LOCAL")
-    if assignment is None or not isinstance(assignment.value, ast.Dict):
-        raise RuntimeError("Could not locate CHECK_LOCAL")
-    edits, found = [], set()
+    assignment = _find_assignment(tree, "CHECK_LOCAL")
+    if not isinstance(assignment.value, ast.Dict):
+        raise RuntimeError("CHECK_LOCAL is not a dictionary")
+    edits = []
     for key_node, value_node in zip(assignment.value.keys, assignment.value.values):
-        language = ast.literal_eval(key_node)
-        found.add(language)
-        if language not in TRANSLATIONS or not isinstance(value_node, ast.List):
+        lang = ast.literal_eval(key_node)
+        if lang not in CHECK_TRANSLATIONS or not isinstance(value_node, ast.List):
             continue
         current = ast.literal_eval(value_node)
         if len(current) >= 26:
             continue
-        if len(current) < 20:
-            raise RuntimeError(f"CHECK_LOCAL[{language!r}] has fewer than 20 entries")
-        additions = TRANSLATIONS[language][max(0, len(current) - 20):]
+        if len(current) != 20:
+            raise RuntimeError(f"CHECK_LOCAL[{lang!r}] has {len(current)} entries; expected 20 before upgrade")
         close = _node_offset(source, value_node, end=True) - 1
-        edits.append((close, ", " + ", ".join(repr(item) for item in additions)))
-    missing_languages = set(TRANSLATIONS) - found
-    if missing_languages:
-        raise RuntimeError("CHECK_LOCAL is missing language entries: " + ", ".join(sorted(missing_languages)))
-    for position, addition in sorted(edits, reverse=True):
-        source = source[:position] + addition + source[position:]
+        additions = ", " + ", ".join(repr(x) for x in CHECK_TRANSLATIONS[lang])
+        edits.append((close, additions))
+    for pos, value in sorted(edits, reverse=True):
+        source = source[:pos] + value + source[pos:]
+    missing = set(CHECK_TRANSLATIONS) - {ast.literal_eval(k) for k in assignment.value.keys}
+    if missing:
+        raise RuntimeError("Missing CHECK_LOCAL language(s): " + ", ".join(sorted(missing)))
     return source
 
 
-def _ensure_narration_openers(source: str) -> str:
+def _replace_once(source: str, old: str, new: str, label: str) -> str:
+    count = source.count(old)
+    if count == 0:
+        if new in source:
+            return source
+        raise RuntimeError(f"Could not locate patch point for {label}")
+    if count != 1:
+        raise RuntimeError(f"Patch point for {label} is ambiguous ({count} matches)")
+    return source.replace(old, new, 1)
+
+
+def _append_to_function(source: str, function_name: str, code: str) -> str:
     tree = ast.parse(source)
-    assignment = _top_assignment(tree, "CHECK_NARRATION_OPENERS")
-    if assignment is None:
-        anchor = _top_assignment(tree, "CHECK_LOCAL")
-        if anchor is None:
-            raise RuntimeError("Could not locate CHECK_LOCAL for narration opener insertion")
-        position = _node_offset(source, anchor, end=True)
-        return source[:position] + "\n\nCHECK_NARRATION_OPENERS = " + repr(NARRATION_OPENERS) + "\n" + source[position:]
-    return _add_dict_entries(source, "CHECK_NARRATION_OPENERS", NARRATION_OPENERS)
-
-
-def _patch_inspect_js(source: str) -> str:
-    match = re.search(r'INSPECT_JS\s*=\s*r?"""(.*?)"""', source, re.S)
-    if not match:
-        raise RuntimeError("Could not locate INSPECT_JS")
-    js = match.group(1)
-    if "json_ld:" in js:
-        return source
-    if "const jsonLd=" not in js:
-        return_match = re.search(r"\breturn\s*\{", js)
-        if not return_match:
-            raise RuntimeError("Could not find the INSPECT_JS return object")
-        js = (js[:return_match.start()] +
-              "const jsonLd=[...document.querySelectorAll('script[type=\\\"application/ld+json\\\"]')].map(s=>(s.textContent||'').trim()).filter(Boolean).slice(0,40);\n " +
-              js[return_match.start():])
-    return_match = re.search(r"\breturn\s*\{", js)
-    if return_match and "json_ld:" not in js:
-        js = js[:return_match.end()] + "json_ld:jsonLd," + js[return_match.end():]
-    return source[:match.start(1)] + js + source[match.end(1):]
-
-
-def _append_function_code(source: str, function_name: str, code: str) -> str:
-    tree = ast.parse(source)
-    node = _top_function(tree, function_name)
+    node = next((x for x in tree.body if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name == function_name), None)
     if node is None:
-        raise RuntimeError(f"Could not locate function {function_name}")
-    block_start, block_end = _node_offset(source, node), _node_offset(source, node, end=True)
-    block = source[block_start:block_end]
-    marker = f"{PATCH_MARKER}_{function_name}"
-    if marker in block:
-        return source
-    injected = ("\n    " + marker + "\n" +
-                "\n".join("    " + line if line else "" for line in code.strip("\n").splitlines()) + "\n")
-    return source[:block_end] + injected + source[block_end:]
+        raise RuntimeError(f"Could not find function {function_name}")
+    lines = source.splitlines(keepends=True)
+    insert_at = node.end_lineno
+    indented = "\n".join("    " + line if line else "" for line in code.strip("\n").splitlines()) + "\n"
+    lines.insert(insert_at, indented)
+    return "".join(lines)
 
 
-def _insert_before_empty_output(source: str, code: str) -> str:
+def _insert_in_function_before(source: str, function_name: str, anchor: str, code: str) -> str:
     tree = ast.parse(source)
-    node = _top_function(tree, "build_stops")
+    node = next((x for x in tree.body if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef)) and x.name == function_name), None)
     if node is None:
-        raise RuntimeError("Could not locate build_stops")
-    for child in ast.walk(node):
-        if isinstance(child, ast.Assign) and isinstance(child.value, ast.List) and not child.value.elts:
-            if any(isinstance(target, ast.Name) and target.id == "output" for target in child.targets):
-                position = _line_offsets(source)[child.lineno - 1]
-                block_start = _node_offset(source, node)
-                block_end = _node_offset(source, node, end=True)
-                if PATCH_MARKER + "_build_stops" in source[block_start:block_end]:
-                    return source
-                injected = "\n".join("    " + line if line else "" for line in code.strip("\n").splitlines()) + "\n"
-                return source[:position] + injected + source[position:]
-    raise RuntimeError("Could not locate output = [] inside build_stops")
-
-
-def _insert_action_handler(source: str) -> str:
-    tree = ast.parse(source)
-    node = _top_function(tree, "execute_recorded_action")
-    if node is None:
-        raise RuntimeError("Could not locate execute_recorded_action")
-    start, end = _node_offset(source, node), _node_offset(source, node, end=True)
+        raise RuntimeError(f"Could not find function {function_name}")
+    start = _line_offsets(source)[node.lineno - 1]
+    end = _line_offsets(source)[node.end_lineno - 1] + len(source.splitlines(keepends=True)[node.end_lineno - 1])
     block = source[start:end]
-    if "stage1_check21_indexing" in block:
+    if anchor not in block:
+        raise RuntimeError(f"Could not find anchor inside {function_name}: {anchor!r}")
+    if MARKER in block:
         return source
-    match = re.search(r'^([ \t]*)if action == ["\']final_summary["\']:', block, re.M)
-    if not match:
-        raise RuntimeError("Could not locate final_summary action in execute_recorded_action")
-    indent = match.group(1)
-    handler = '''if action in ("stage1_check21_indexing", "stage1_check22_product_schema", "stage1_check23_social_activity",
-                  "stage1_check24_email_auth", "stage1_check25_partner_path", "stage1_check26_mobile_qr"):
-    evidence = {
-        "stage1_check21_indexing": _stage1_as_dict(t.get("site_indexing_search")),
-        "stage1_check22_product_schema": _stage1_as_dict(t.get("structured_data")),
-        "stage1_check23_social_activity": _stage1_as_dict(t.get("social_activity")),
-        "stage1_check24_email_auth": _stage1_as_dict(t.get("dns_authentication")),
-        "stage1_check25_partner_path": _stage1_as_dict(t.get("partner_program")),
-        "stage1_check26_mobile_qr": _stage1_as_dict(t.get("mobile_qr_readiness")),
-    }
-    if action == "stage1_check26_mobile_qr":
-        try:
-            await page.set_viewport_size({"width": 375, "height": 812})
-        except Exception:
-            pass
-    check_data = _stage1_as_dict(stop.get("check_data"))
-    return {"stage1_evidence": evidence.get(action, {}),
-            "plain_finding": check_data.get("plain_finding", ""),
-            "why_it_matters": check_data.get("why_it_matters", "")}
-
-'''
-    rendered = "\n".join(indent + line if line else "" for line in handler.rstrip("\n").split("\n")) + "\n"
-    insert_at = start + match.start()
-    return source[:insert_at] + rendered + source[insert_at:]
-
-
-def _patch_report_count(source: str) -> str:
-    updated, _ = re.subn(r'("mandatory_check_count"\s*:\s*)20\b', r'\g<1>26', source, count=1)
-    updated = updated.replace("6-Pillar, 20-Point Live Forensic Digital Footprint Audit",
-                              "6-Pillar, 26-Point Live Forensic Digital Footprint Audit", 1)
-    updated = updated.replace("{cnum}/20 [", "{cnum}/26 [")
-    updated = updated.replace("6-pillar / 20-check live forensic storefront audit",
-                              "6-pillar / 26-check live forensic storefront audit", 1)
-    return updated
+    replacement = code.rstrip() + "\n" + anchor
+    block = block.replace(anchor, replacement, 1)
+    return source[:start] + block + source[end:]
 
 
 def upgrade(source: str) -> str:
-    if PATCH_MARKER in source:
-        ast.parse(source)
+    if MARKER in source and "# STAGE1_TRAFFIC_ORDER_CARD_ADS_PATCH" in source and "# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26" in source:
         return source
 
-    if 'GEMINI_KEY = "' not in source:
-        raise RuntimeError("The expected hardcoded GEMINI_KEY setting was not found; source was not changed")
-
-    for required in ("async def collect_secondary", "async def collect_ad_and_search_evidence",
-                     "def finalize_checks", "def build_stops", "async def execute_recorded_action",
-                     "def write_report", "CHECKS", "CHECK_LOCAL", "INSPECT_JS"):
+    # Verify core preservation requirements before touching the source.
+    for required in ('GEMINI_KEY = "', 'PORT = int(os.getenv("PORT", 8000))',
+                     'async def collect_storefront', 'def finalize_checks',
+                     'def build_stops', 'async def execute_recorded_action',
+                     'async def collect_ad_and_search_evidence', 'async def collect_secondary'):
         if required not in source:
-            raise RuntimeError(f"Required existing main.py component is missing: {required}")
+            raise RuntimeError(f"Existing main.py does not contain required preserved feature: {required}")
 
-    # Keep Railway's dynamic port behavior when upgrading older copies.
-    if not re.search(r"^import os(?:\s|$)", source, re.M):
-        future_line = re.search(r"^from __future__ import [^\n]+\n", source, re.M)
-        if future_line:
-            source = source[:future_line.end()] + "import os\n" + source[future_line.end():]
-        else:
-            source = "import os\n" + source
+    source = _upsert_helpers(source)
 
-    if re.search(r"^PORT\s*=", source, re.M):
-        source = re.sub(r"^PORT\s*=.*$", 'PORT = int(os.getenv("PORT", 8000))',
-                        source, count=1, flags=re.M)
-    else:
-        host_line = re.search(r"^HOST\s*=.*$", source, re.M)
-        if host_line:
-            source = source[:host_line.end()] + '\nPORT = int(os.getenv("PORT", 8000))' + source[host_line.end():]
-
+    # Check registry and all 15 existing language labels.
     source = _add_dict_entries(source, "CHECKS", {
         21: (3, "Search & AI Discovery Indexing", "Long-Term Growth"),
         22: (3, "AI Shopping & Product Schema", "Long-Term Growth"),
@@ -561,166 +417,263 @@ def upgrade(source: str) -> str:
         25: (1, "Partner & Affiliate Channel", "Long-Term Growth"),
         26: (2, "Mobile & QR Landing Readiness", "High-Impact Fixes"),
     })
-    source = _add_local_translations(source)
-    source = _ensure_narration_openers(source)
-    source = _patch_inspect_js(source)
-    source = _upsert_helpers(source)
+    source = _add_check_local(source)
+    source = _add_dict_entries(source, "CHECK_NARRATION_OPENERS", OPENERS)
 
-    search_code = '''
-# Stage 1: sample pages indexed under the store's own public address.
-_domain = _stage1_domain(t)
-if _domain and not t.get("site_indexing_search"):
-    try:
-        t["site_indexing_search"] = await discover_search(t, f"site:{_domain}")
-        _rows = _stage1_as_list(_stage1_as_dict(t.get("site_indexing_search")).get("results"))
-        _own = [row for row in _rows if _stage1_domain({"host": urlparse(str(_stage1_as_dict(row).get("url", "")).hostname or "")}) == _domain]
-        t["site_indexing_search"]["indexed_page_count"] = len(_own)
-    except Exception as exc:
-        t["site_indexing_search"] = {"url": "", "results": [], "indexed_page_count": 0, "error": type(exc).__name__}
+    # INSPECT_JS: move the existing JSON-LD capture before the H1 collection and expose it.
+    json_line = " const jsonLd=[...document.querySelectorAll('script[type=\"application/ld+json\"]')].map(s=>(s.textContent||'').trim()).filter(Boolean).slice(0,30);"
+    if json_line not in source:
+        raise RuntimeError("INSPECT_JS JSON-LD collection line not found")
+    source = source.replace(json_line + "\n", "", 1)
+    headings_anchor = " const headings=[...document.querySelectorAll('h1')]"
+    if headings_anchor not in source:
+        raise RuntimeError("INSPECT_JS headings anchor not found")
+    source = source.replace(headings_anchor, json_line + "\n" + headings_anchor, 1)
+    if "json_ld:jsonLd" not in source:
+        source = _replace_once(source, "h1:headings.slice(0,5),", "h1:headings.slice(0,5),json_ld:jsonLd,", "INSPECT_JS JSON-LD result")
+
+    # Preserve the existing storefront crawl and make its product schema snapshot explicit.
+    source = _replace_once(source, '            t["pages"] = pages\n            template_errors = []',
+                          '            t["pages"] = pages\n            t["product_schema_source"] = as_list(as_dict(pages.get("product")).get("json_ld"))\n            template_errors = []',
+                          "storefront product schema snapshot")
+
+    # The self-contained helper calls now populate site_indexing_search and structured_data.
+
+    # Extend telemetry defaults without changing existing evidence keys.
+    source = _replace_once(source,
+        '        "indexing_search": {}, "structured_data": {}, "dns_authentication": {},',
+        '        "indexing_search": {}, "site_indexing_search": {}, "structured_data": {}, "dns_authentication": {},',
+        "site indexing telemetry default")
+
+    # Add the six verdicts after the original 20 verdicts have been fully finalized.
+    finalize_add = r'''
+    # STAGE1_CHECKS_21_26_PATCH: six additional standalone traffic and attention checks.
+    site_search = as_dict(t.get("site_indexing_search"))
+    site_rows = as_list(site_search.get("results"))
+    site_count = int(site_search.get("indexed_page_count", 0) or len([x for x in site_rows if host_of(str(as_dict(x).get("url", ""))) == t.get("host")]))
+    schema_ready = bool(as_dict(t.get("structured_data")).get("product_found") and
+                        as_dict(t.get("structured_data")).get("offer_found") and
+                        as_dict(t.get("structured_data")).get("price_present"))
+    social_rows = as_list(as_dict(t.get("social_activity")).get("dormant_profiles"))
+    social_rows += [x for x in as_list(t.get("social_profiles")) if as_dict(x).get("dormant_account")]
+    dns_result = as_dict(t.get("dns_authentication"))
+    partner_result = as_dict(t.get("partner_program"))
+    mobile_result = as_dict(t.get("mobile_qr_readiness"))
+    mobile_redirects = as_list(mobile_result.get("redirect_tests"))
+    mobile_overflow = as_dict(t.get("mobile")).get("overflow") is True or mobile_result.get("mobile_overflow") is True
+    mobile_redirect_failed = bool(mobile_redirects) and not all(bool(as_dict(x).get("clean_https_store_destination")) for x in mobile_redirects)
+    contact_proof = str(t.get("contact_url") or t.get("store_url") or "")
+    dormant_profile = str(as_dict(social_rows[0]).get("profile") or as_dict(social_rows[0]).get("url") or "") if social_rows else ""
+    partner_proof = str(partner_result.get("proof_url") or t.get("store_url") or "")
+    search_proof = str(site_search.get("url") or "https://html.duckduckgo.com/html/?q=" + quote_plus("site:" + str(t.get("host", ""))))
+    product_proof = str(t.get("product_url") or t.get("store_url") or "")
+    mobile_status = "FAIL" if mobile_overflow or mobile_redirect_failed else "RISK" if not mobile_redirects or as_dict(t.get("mobile")).get("tested") is not True else "PASS"
+    dns_known = bool(dns_result.get("lookup_complete"))
+    dns_status = "FAIL" if dns_known and not dns_result.get("both_present") else "RISK" if not dns_known else "PASS"
+    extra_checks = [
+        check_result(21, "FAIL" if site_count < 2 else "PASS",
+                     "Fewer than two public store pages appeared in the sampled search results." if site_count < 2 else "At least two public store pages appeared in the sampled search results.",
+                     plain_finding="Your product and store pages barely appear in public search results" if site_count < 2 else "Your store pages appear in public search results.",
+                     why_it_matters="Buyers searching Google or AI tools cannot discover your store organically." if site_count < 2 else "Visible product and store pages give interested buyers another way to find the business.",
+                     proof_url=search_proof, indexed_page_count=site_count),
+        check_result(22, "FAIL" if not schema_ready else "PASS",
+                     "The product page does not provide complete, readable product details for shopping services." if not schema_ready else "The product page provides readable product details for shopping services.",
+                     plain_finding="Your product pages lack structured product data for AI shopping assistants" if not schema_ready else "Your product pages provide clear product details for AI shopping assistants.",
+                     why_it_matters="ChatGPT, Perplexity, and Google AI cannot read your prices or recommend your items." if not schema_ready else "Clear product details help shopping assistants understand and present your items.",
+                     proof_url=product_proof),
+        check_result(23, "RISK" if social_rows else "PASS",
+                     "At least one linked social profile has no recent visible posting activity." if social_rows else "No linked social profile was confirmed to be inactive from visible dates.",
+                     plain_finding="At least one linked social profile appears inactive or outdated" if social_rows else "The linked social profiles show recent visible activity or no confirmed long pause.",
+                     why_it_matters="Shoppers checking your social pages before buying see a quiet brand and hesitate." if social_rows else "Recent social activity reassures shoppers that the brand is present and responsive.",
+                     proof_url=dormant_profile or (as_list(t.get("social_linked_profiles")) or [t.get("store_url")])[0]),
+        check_result(24, dns_status,
+                     "The store's sending address is missing one or both important email protections." if dns_status == "FAIL" else "The main email protections were found." if dns_status == "PASS" else "The public email protection check could not be completed.",
+                     plain_finding="Your domain is missing email authentication protections" if dns_status == "FAIL" else "Your domain has the main email protections in place." if dns_status == "PASS" else "Your email protections could not be confirmed from public records.",
+                     why_it_matters="Outbound outreach and store emails risk landing straight in customers' spam folders." if dns_status == "FAIL" else "Email protections help customer messages reach the inbox they expect.",
+                     proof_url=contact_proof),
+        check_result(25, "RISK" if partner_result.get("missing") else "PASS",
+                     "The store does not show a clear public route for creators, partners, or wholesale buyers." if partner_result.get("missing") else "A public partner or affiliate route was found.",
+                     plain_finding="Your store has no visible partner, creator, or affiliate signup path" if partner_result.get("missing") else "Your store has a visible partner or affiliate path.",
+                     why_it_matters="You are missing free word-of-mouth traffic from creators and partners who could promote your products." if partner_result.get("missing") else "A clear partner route helps creators and business buyers start working with the store.",
+                     proof_url=partner_proof),
+        check_result(26, mobile_status,
+                     "The secure web address or phone layout creates friction for visitors arriving from a QR code." if mobile_status == "FAIL" else "The phone landing and secure web address passed the sampled checks." if mobile_status == "PASS" else "The phone landing or secure address could not be fully confirmed.",
+                     plain_finding="Mobile visitors or packaging QR scans hit layout overflow or redirect friction" if mobile_status == "FAIL" else "Mobile visitors and QR scans reach a usable store page." if mobile_status == "PASS" else "Mobile and QR landing readiness could not be fully confirmed.",
+                     why_it_matters="Anyone scanning a QR code or opening your link on a phone sees a broken mobile layout." if mobile_status == "FAIL" else "A secure page that fits a phone helps visitors continue after scanning a code.",
+                     proof_url=str(t.get("store_url") or ""), mobile_viewport="375x812"),
+    ]
+    existing_ids = {int(as_dict(x).get("check_id", 0)) for x in as_list(t.get("checks"))}
+    t["checks"] = as_list(t.get("checks")) + [x for x in extra_checks if int(x["check_id"]) not in existing_ids]
+    proof_by_id = {21: search_proof, 22: product_proof, 23: dormant_profile or t.get("store_url"),
+                   24: contact_proof, 25: partner_proof, 26: t.get("store_url")}
+    for row in t["checks"]:
+        cid = int(as_dict(row).get("check_id", 0))
+        if cid in proof_by_id:
+            row.setdefault("proof_url", str(proof_by_id[cid] or t.get("store_url") or ""))
+    t["root_cause_chain"] = [x for x in t["checks"] if x.get("status") in ("FAIL", "RISK")]
+    t["three_buckets"] = {name: [x["check_id"] for x in t["checks"] if x.get("bucket") == name]
+                           for name in ("Immediate Cash Stops", "High-Impact Fixes", "Long-Term Growth")}
+    fail_count = sum(x.get("status") == "FAIL" for x in t["checks"])
+    risk_count = sum(x.get("status") == "RISK" for x in t["checks"])
+    if fail_count >= 6:
+        t["verdict"] = "CRITICAL LEAKS DETECTED"
+    elif fail_count >= 3 or risk_count >= 6:
+        t["verdict"] = "SIGNIFICANT GROWTH FRICTION"
+    elif fail_count or risk_count:
+        t["verdict"] = "IMPROVEMENT OPPORTUNITIES"
+    else:
+        t["verdict"] = "NO MAJOR ISSUES OBSERVED"
 '''
-    source = _append_function_code(source, "collect_ad_and_search_evidence", search_code)
+    finalize_anchor = '    else:\n        t["verdict"] = "NO MAJOR ISSUES OBSERVED"\n'
+    source = _replace_once(source, finalize_anchor, finalize_anchor + finalize_add, "checks 21–26 final verdict integration")
 
-    collection_code = '''
-if not t.get("store_password_locked"):
-    await collect_dns_authentication(t)
-    parse_jsonld_product_schema(t)
-    summarize_social_activity(t)
-    await collect_partner_and_qr_readiness(t)
+    # Append non-PASS Check 21–26 tuples directly to the existing stop queue.
+    direct_stops = r'''    check_rows = {int(as_dict(x).get("check_id", 0)): as_dict(x) for x in as_list(t.get("checks"))}
+    stage_specs = [
+        (21, "check21_indexing", 3, str(as_dict(t.get("site_indexing_search")).get("url") or home), "body"),
+        (22, "check22_product_schema", 3, product, "main, body"),
+        (23, "check23_social_dormancy", 6, home, "main, body"),
+        (24, "check24_email_auth", 4, contact, "footer, main, body"),
+        (25, "check25_partner_path", 5, home, "footer, nav, main"),
+        (26, "check26_mobile_qr", 2, home, "body"),
+    ]
+    for check_id, stop_id, pillar_id, target_url, selector in stage_specs:
+        row = check_rows.get(check_id, {})
+        if row and str(row.get("status", "RISK")).upper() != "PASS":
+            stops.append((stop_id, check_id, pillar_id, target_url, selector))
 '''
-    source = _append_function_code(source, "collect_secondary", collection_code)
+    output_anchor = "    output = []\n"
+    source = _insert_in_function_before(source, "build_stops", output_anchor, direct_stops)
 
-    finalize_code = r'''
-# Add checks 21–26 using the evidence collected above.
-_domain = _stage1_domain(t)
-_site = _stage1_as_dict(t.get("site_indexing_search"))
-_site_rows = _stage1_as_list(_site.get("results"))
-_site_count = _site.get("indexed_page_count")
-if _site_count is None:
-    _site_count = sum(1 for row in _site_rows if _domain and _domain in str(_stage1_as_dict(row).get("url", "")).lower())
-try:
-    _site_count = int(_site_count or 0)
-except (TypeError, ValueError):
-    _site_count = 0
-_schema = _stage1_as_dict(t.get("structured_data"))
-_schema_ok = bool(_schema.get("product_found") and _schema.get("offer_found") and _schema.get("price_present"))
-_social = _stage1_as_dict(t.get("social_activity"))
-_dormant = _stage1_as_list(_social.get("dormant_profiles"))
-_dns = _stage1_as_dict(t.get("dns_authentication"))
-_partner = _stage1_as_dict(t.get("partner_program"))
-_mobile_qr = _stage1_as_dict(t.get("mobile_qr_readiness"))
-_redirects = _stage1_as_list(_mobile_qr.get("redirect_tests"))
-_overflow = _stage1_as_dict(t.get("mobile")).get("overflow") is True or _mobile_qr.get("mobile_overflow") is True
-_redirect_failed = bool(_redirects) and not all(bool(_stage1_as_dict(row).get("clean_https_store_destination")) for row in _redirects)
-_dns_status = "FAIL" if _dns.get("lookup_complete") and not _dns.get("both_present") else "RISK" if not _dns.get("lookup_complete") else "PASS"
-_mobile_status = "FAIL" if _overflow or _redirect_failed else "RISK" if not _redirects or _mobile_qr.get("mobile_tested") is not True else "PASS"
-_pages = _stage1_as_dict(t.get("pages"))
-_product_url = str(t.get("product_url") or _stage1_as_dict(_pages.get("product")).get("url") or t.get("store_url") or "")
-_home_url = str(t.get("store_url") or t.get("origin") or "")
-_contact_url = str(t.get("contact_url") or _home_url)
-_search_url = str(_site.get("url") or "https://html.duckduckgo.com/html/?q=" + __import__("urllib.parse", fromlist=["quote_plus"]).quote_plus("site:" + _domain))
-_social_url = str((_dormant[0].get("profile") or _dormant[0].get("url") or "") if _dormant else _home_url)
-_partner_url = str(_partner.get("proof_url") or _home_url)
-_stage1_checks = [
-    {"check_id": 21, "pillar": 3, "name": "Search & AI Discovery Indexing", "bucket": "Long-Term Growth",
-     "status": "FAIL" if _site_count < 2 else "PASS",
-     "evidence": "Fewer than two store pages appeared in public search results." if _site_count < 2 else "At least two store pages appeared in public search results.",
-     "plain_finding": "Your product and store pages barely appear in public search results" if _site_count < 2 else "Your store pages appear in public search results.",
-     "why_it_matters": "Buyers searching Google or AI tools cannot discover your store organically." if _site_count < 2 else "Visible store pages give interested buyers another way to discover the business.", "proof_url": _search_url},
-    {"check_id": 22, "pillar": 3, "name": "AI Shopping & Product Schema", "bucket": "Long-Term Growth",
-     "status": "PASS" if _schema_ok else "FAIL",
-     "evidence": "The product page provides product details, an offer, and a price." if _schema_ok else "The product page does not provide complete product details for shopping assistants.",
-     "plain_finding": "Your product pages provide clear product details for AI shopping assistants." if _schema_ok else "Your product pages lack structured product data for AI shopping assistants",
-     "why_it_matters": "Clear product details help shopping assistants understand and present your items." if _schema_ok else "ChatGPT, Perplexity, and Google AI cannot read your prices or recommend your items.", "proof_url": _product_url},
-    {"check_id": 23, "pillar": 6, "name": "Social Posting Consistency", "bucket": "High-Impact Fixes",
-     "status": "RISK" if _dormant else "PASS",
-     "evidence": "At least one linked social profile has visible posting activity older than three months." if _dormant else "No linked profile was confirmed to have a long posting pause.",
-     "plain_finding": "At least one linked social profile appears inactive or outdated" if _dormant else "The linked social profiles show recent visible activity or no confirmed long pause.",
-     "why_it_matters": "Shoppers checking your social pages before buying see a quiet brand and hesitate." if _dormant else "Recent social activity reassures shoppers that the brand is present and responsive.", "proof_url": _social_url},
-    {"check_id": 24, "pillar": 4, "name": "Email Domain Authentication", "bucket": "Immediate Cash Stops",
-     "status": _dns_status,
-     "evidence": "Important email protections are missing." if _dns_status == "FAIL" else "The main email protections are present." if _dns_status == "PASS" else "Public email protections could not be confirmed.",
-     "plain_finding": "Your domain is missing email authentication protections" if _dns_status == "FAIL" else "Your domain has the main email protections in place." if _dns_status == "PASS" else "Your email protections could not be confirmed from public records.",
-     "why_it_matters": "Outbound outreach and store emails risk landing straight in customers' spam folders." if _dns_status == "FAIL" else "Email protections help customer messages reach the inbox they expect.", "proof_url": _contact_url},
-    {"check_id": 25, "pillar": 1, "name": "Partner & Affiliate Channel", "bucket": "Long-Term Growth",
-     "status": "RISK" if _partner.get("missing", True) else "PASS",
-     "evidence": "No public partner or creator signup route was found." if _partner.get("missing", True) else "A public partner or creator signup route was found.",
-     "plain_finding": "Your store has no visible partner, creator, or affiliate signup path" if _partner.get("missing", True) else "Your store has a visible partner or affiliate path.",
-     "why_it_matters": "You are missing free word-of-mouth traffic from creators and partners who could promote your products." if _partner.get("missing", True) else "A clear partner route helps creators and business buyers start working with the store.", "proof_url": _partner_url},
-    {"check_id": 26, "pillar": 2, "name": "Mobile & QR Landing Readiness", "bucket": "High-Impact Fixes",
-     "status": _mobile_status,
-     "evidence": "The secure web address or phone layout creates friction for visitors arriving from a QR code." if _mobile_status == "FAIL" else "The phone landing and secure web address passed the sampled checks." if _mobile_status == "PASS" else "The phone landing or secure address could not be fully confirmed.",
-     "plain_finding": "Mobile visitors or packaging QR scans hit layout overflow or redirect friction" if _mobile_status == "FAIL" else "Mobile visitors and QR scans reach a usable store page." if _mobile_status == "PASS" else "Mobile and QR landing readiness could not be fully confirmed.",
-     "why_it_matters": "Anyone scanning a QR code or opening your link on a phone sees a broken mobile layout." if _mobile_status == "FAIL" else "A secure page that fits a phone helps visitors continue after scanning a code.", "proof_url": _home_url},
-]
-_existing_ids = {int(_stage1_as_dict(row).get("check_id", 0)) for row in _stage1_as_list(t.get("checks"))}
-t["checks"] = _stage1_as_list(t.get("checks")) + [row for row in _stage1_checks if row["check_id"] not in _existing_ids]
-t["root_cause_chain"] = [row for row in t["checks"] if str(row.get("status", "")).upper() in ("FAIL", "RISK")]
-t["three_buckets"] = {bucket: [row.get("check_id") for row in t["checks"] if row.get("bucket") == bucket]
-                       for bucket in ("Immediate Cash Stops", "High-Impact Fixes", "Long-Term Growth")}
-_failures = sum(str(row.get("status", "")).upper() == "FAIL" for row in t["checks"])
-_risks = sum(str(row.get("status", "")).upper() == "RISK" for row in t["checks"])
-if _failures >= 6:
-    t["verdict"] = "CRITICAL LEAKS DETECTED"
-elif _failures >= 3 or _risks >= 6:
-    t["verdict"] = "SIGNIFICANT GROWTH FRICTION"
-elif _failures or _risks:
-    t["verdict"] = "IMPROVEMENT OPPORTUNITIES"
-else:
-    t["verdict"] = "NO MAJOR ISSUES OBSERVED"
-'''
-    finalize_code = finalize_code.replace("\\n", "\n")
-    source = _append_function_code(source, "finalize_checks", finalize_code)
+    # Give the six actions a dedicated evidence return in the live execution layer.
+    action_anchor = '    if action == "final_summary":\n'
+    action_code = '''    if action in ("check21_indexing", "check22_product_schema", "check23_social_dormancy",\n                  "check24_email_auth", "check25_partner_path", "check26_mobile_qr"):\n        evidence_map = {\n            "check21_indexing": as_dict(t.get("site_indexing_search")),\n            "check22_product_schema": as_dict(t.get("structured_data")),\n            "check23_social_dormancy": as_dict(t.get("social_activity")),\n            "check24_email_auth": as_dict(t.get("dns_authentication")),\n            "check25_partner_path": as_dict(t.get("partner_program")),\n            "check26_mobile_qr": as_dict(t.get("mobile_qr_readiness")),\n        }\n        return {"stage1_check_evidence": evidence_map.get(action, {}),\n                "plain_finding": as_dict(stop.get("check_data")).get("plain_finding", ""),\n                "why_it_matters": as_dict(stop.get("check_data")).get("why_it_matters", "")}\n\n'''
+    source = _replace_once(source, action_anchor, action_code + action_anchor, "live action evidence handlers")
 
-    build_code = r'''
-# Add camera stops for non-passing Stage 1 checks before the existing executive finale.
-_home_url = str(t.get("store_url") or t.get("origin") or "")
-_check_rows = {int(_stage1_as_dict(row).get("check_id", 0)): _stage1_as_dict(row) for row in _stage1_as_list(t.get("checks"))}
-_existing_stop_ids = {str(item[0]) for item in stops if isinstance(item, (tuple, list)) and item}
-_stage1_specs = [
-    (21, "stage1_check21_indexing", 3, str(_stage1_as_dict(t.get("site_indexing_search")).get("url") or _stage1_as_dict(t.get("indexing_search")).get("url") or _home_url), "body"),
-    (22, "stage1_check22_product_schema", 3, str(t.get("product_url") or _stage1_as_dict(_stage1_as_dict(t.get("pages")).get("product")).get("url") or _home_url), "main, body"),
-    (23, "stage1_check23_social_activity", 6, str(next((_stage1_as_dict(row).get("profile") or _stage1_as_dict(row).get("url") for row in _stage1_as_list(_stage1_as_dict(t.get("social_activity")).get("dormant_profiles"))), _home_url)), "main, body"),
-    (24, "stage1_check24_email_auth", 4, str(t.get("contact_url") or _home_url), "footer, main, body"),
-    (25, "stage1_check25_partner_path", 1, str(_stage1_as_dict(t.get("partner_program")).get("proof_url") or _home_url), "footer, nav, main"),
-    (26, "stage1_check26_mobile_qr", 2, _home_url, "body"),
-]
-for _cid, _stop_id, _pillar, _target, _selector in _stage1_specs:
-    _row = _check_rows.get(_cid, {})
-    if _row and str(_row.get("status", "RISK")).upper() != "PASS" and _stop_id not in _existing_stop_ids:
-        stops.append((_stop_id, _cid, _pillar, _target, _selector))
-'''
-    source = _insert_before_empty_output(source, build_code)
+    # Ensure report metadata reflects all 26 checks.
+    source = _replace_once(source, '"mandatory_check_count": 20,', '"mandatory_check_count": 26,', "report check count")
 
-    tree = ast.parse(source)
-    build_node = _top_function(tree, "build_stops")
-    for node in ast.walk(build_node):
-        if (isinstance(node, ast.Assign) and
-                any(isinstance(x, ast.Name) and x.id == "stage1_checks" for x in node.targets) and
-                isinstance(node.value, ast.Set)):
-            existing = {ast.literal_eval(x) for x in node.value.elts}
-            missing = {21, 22, 23, 24, 25, 26} - existing
-            if missing:
-                position = _node_offset(source, node.value, end=True) - 1
-                source = source[:position] + ", " + ", ".join(str(x) for x in sorted(missing)) + source[position:]
-            break
-
-    source = _insert_action_handler(source)
-    source = _patch_report_count(source)
-    source = source.replace("from __future__ import annotations\n",
-                            "from __future__ import annotations\n\n" + PATCH_MARKER + "\n", 1)
+    # Mark the upgrade at the top-level after imports; makes repeated runs harmless.
+    if MARKER not in source:
+        source = source.replace('from __future__ import annotations\n',
+                                'from __future__ import annotations\n\n' + MARKER + '\n', 1)
+    source = apply_traffic_presentation_patch(source)
     return source
 
 
-def _verify(source: str, filename: str) -> None:
-    ast.parse(source, filename=filename)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".py", delete=False) as handle:
-        handle.write(source)
-        temp_path = Path(handle.name)
+def apply_traffic_presentation_patch(source: str) -> str:
+    """Put every traffic/attention scene before conversion and add the diagnosis HUD."""
+    marker = "# STAGE1_TRAFFIC_ORDER_CARD_ADS_PATCH"
+    if marker in source:
+        return source
+
+    def once(text: str, old: str, new: str, label: str) -> str:
+        count = text.count(old)
+        if count == 0:
+            if new in text:
+                return text
+            raise RuntimeError(f"Cannot patch {label}: anchor not found")
+        if count != 1:
+            raise RuntimeError(f"Cannot patch {label}: anchor occurs {count} times")
+        return text.replace(old, new, 1)
+
+    source = once(source,
+        'HUD_JS = r"""({banner,pointer,selector,status,finding,impact})=>{',
+        'HUD_JS = r"""({banner,pointer,selector,status,finding,impact,diagnosis})=>{',
+        "HUD_JS diagnosis argument")
+    hud_root = "  const root=document.body||document.documentElement;if(!root)return {ok:false,reason:'body-not-ready'};"
+    ad_hide = r"""  const adStyleId='__stage1_hide_third_party_ads';
+  if(!document.getElementById(adStyleId)){
+   const adStyle=document.createElement('style');adStyle.id=adStyleId;
+   adStyle.textContent='ins.adsbygoogle,[id^="google_ads"],iframe[src*="doubleclick"],iframe[src*="googlesyndication"]{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important;max-height:0!important;max-width:0!important;}';
+   (document.head||root).appendChild(adStyle);
+  }
+  const hideThirdPartyAds=()=>{try{document.querySelectorAll('ins.adsbygoogle, [id^="google_ads"], iframe[src*="doubleclick"], iframe[src*="googlesyndication"]').forEach(el=>{el.style.setProperty('display','none','important');el.style.setProperty('visibility','hidden','important');el.style.setProperty('pointer-events','none','important');});}catch(e){}};
+  hideThirdPartyAds();
+  if(!window.__stage1AdObserver && document.documentElement){
+   window.__stage1AdObserver=new MutationObserver(hideThirdPartyAds);
+   window.__stage1AdObserver.observe(document.documentElement,{childList:true,subtree:true});
+  }
+"""
+    source = once(source, hud_root, hud_root + "\n" + ad_hide.rstrip(), "HUD third-party ad suppression")
+    diagnosis_js = r"""  if(banner==='STAGE 1 TRAFFIC DIAGNOSIS' && Array.isArray(diagnosis)){
+   const card=document.createElement('section');card.id='__stage1_traffic_diagnosis';
+   Object.assign(card.style,{position:'fixed',inset:'0',margin:'auto',width:'min(760px,92vw)',height:'fit-content',maxHeight:'78vh',overflow:'auto',zIndex:'2147483646',display:'block',background:'#101827',color:'#fff',border:'2px solid #38bdf8',borderRadius:'12px',padding:'22px 26px',boxShadow:'0 12px 36px rgba(0,0,0,.55)',font:'14px/1.45 Arial,sans-serif',boxSizing:'border-box'});
+   const heading=document.createElement('h2');heading.textContent='STAGE 1 TRAFFIC DIAGNOSIS';
+   Object.assign(heading.style,{margin:'0 0 12px',fontSize:'21px',letterSpacing:'.04em',color:'#7dd3fc'});card.appendChild(heading);
+   if(!diagnosis.length){const ok=document.createElement('p');ok.textContent='No confirmed traffic or attention problems were found in the sampled evidence.';card.appendChild(ok);}
+   diagnosis.forEach(item=>{const row=document.createElement('div');Object.assign(row.style,{padding:'9px 0',borderTop:'1px solid #334155'});
+    const title=document.createElement('strong');title.textContent=(item.status||'RISK')+' · '+(item.name||'Traffic finding');
+    const detail=document.createElement('div');detail.textContent=item.finding||item.plain_finding||'Evidence requires review.';
+    const why=document.createElement('small');why.textContent=item.impact||item.why_it_matters||'';why.style.color='#cbd5e1';
+    row.append(title,detail,why);card.appendChild(row);});
+   root.appendChild(card);
+  }
+"""
+    source = once(source, "  root.appendChild(hud);", diagnosis_js + "  root.appendChild(hud);", "traffic diagnosis HUD card")
+
+    # Group the traffic categories in their requested sequence, then append the diagnosis stop.
+    build_anchor = "    # Always finish with a visual executive summary, including the three action buckets and QR booking link."
+    ordering = r"""    # STAGE1_TRAFFIC_ORDER_CARD_ADS_PATCH: traffic first, conversion second.
+    traffic_group_order = {
+        1: 0, 2: 1, 3: 2, 4: 3, 9: 4, 10: 5, 11: 6, 12: 7,
+        18: 8, 19: 9, 20: 10, 21: 11, 22: 12, 23: 13,
+        24: 14, 25: 15, 26: 16,
+    }
+    traffic_ids = set(traffic_group_order)
+    traffic_items = [x for x in output if int(x.get("check", 0)) in traffic_ids]
+    conversion_items = [x for x in output if int(x.get("check", 0)) not in traffic_ids]
+    traffic_items.sort(key=lambda x: (traffic_group_order.get(int(x.get("check", 0)), 999),
+        severity.get(str(as_dict(x.get("check_data")).get("status", "RISK")).upper(), 1),
+        int(x.get("check", 0)), int(x.get("profile_index", 0))))
+    conversion_items.sort(key=lambda x: (severity.get(str(as_dict(x.get("check_data")).get("status", "RISK")).upper(), 1),
+        int(x.get("check", 99)), int(x.get("profile_index", 0))))
+    diagnosis_rows = []
+    for item in traffic_items:
+        row = as_dict(item.get("check_data"))
+        if str(row.get("status", "RISK")).upper() in ("FAIL", "RISK"):
+            diagnosis_rows.append({"status": row.get("status", "RISK"),
+                "name": row.get("name") or CHECKS.get(int(item.get("check", 0)), (0, item.get("stop_id", "Traffic check"), ""))[1],
+                "finding": row.get("plain_finding") or row.get("evidence") or item.get("pointer_label", ""),
+                "impact": row.get("why_it_matters", "")})
+    traffic_summary_stop = {"stop_id": "stage1_traffic_summary", "check": 21, "pillar": 3,
+        "bucket": "Long-Term Growth", "target_url": home, "selector": "body",
+        "pointer_label": "STAGE 1 TRAFFIC DIAGNOSIS", "action": "stage1_traffic_summary",
+        "check_data": {"status": "RISK" if diagnosis_rows else "PASS",
+            "plain_finding": (f"{len(diagnosis_rows)} traffic and attention issue(s) need review." if diagnosis_rows else "No confirmed traffic and attention problems were found."),
+            "why_it_matters": "This diagnosis consolidates paid traffic, search and AI discovery, social reputation, email protection, partner access, and mobile QR readiness before storefront conversion is reviewed."},
+        "traffic_diagnosis": diagnosis_rows}
+    output = traffic_items + [traffic_summary_stop] + conversion_items
+"""
+    source = once(source, build_anchor, ordering + "\n" + build_anchor, "traffic-first stop ordering")
+
+    # The summary card is displayed by the same live HUD execution path.
+    install_anchor = """    try:
+        return as_dict(await page.evaluate(HUD_JS, {"banner": banner, "pointer": pointer,
+            "selector": stop.get("selector", "body"), "status": check.get("status", "RISK"),
+            "finding": finding, "impact": impact}))
+"""
+    install_replacement = """    diagnosis = as_list(stop.get("traffic_diagnosis")) if stop.get("stop_id") == "stage1_traffic_summary" else []
+    if stop.get("stop_id") == "stage1_traffic_summary":
+        banner = "STAGE 1 TRAFFIC DIAGNOSIS"
+        pointer = "Traffic and attention findings before storefront conversion"
     try:
-        py_compile.compile(str(temp_path), doraise=True)
-    finally:
-        temp_path.unlink(missing_ok=True)
-        Path(str(temp_path) + "c").unlink(missing_ok=True)
+        return as_dict(await page.evaluate(HUD_JS, {"banner": banner, "pointer": pointer,
+            "selector": stop.get("selector", "body"), "status": check.get("status", "RISK"),
+            "finding": finding, "impact": impact, "diagnosis": diagnosis}))
+"""
+    source = once(source, install_anchor, install_replacement, "install_hud diagnosis data")
+    action_anchor = '    if action == "final_summary":\n'
+    action_code = """    if action == "stage1_traffic_summary":
+        return {"stage1_traffic_diagnosis": as_list(stop.get("traffic_diagnosis")),
+                "traffic_checks_completed_before_conversion": True}
+
+"""
+    source = once(source, action_anchor, action_code + action_anchor, "traffic diagnosis action")
+    source = source.replace('from __future__ import annotations\n',
+                            'from __future__ import annotations\n\n' + marker + '\n', 1)
+    return source
+
 
 
 def main() -> int:
@@ -728,28 +681,30 @@ def main() -> int:
     if not target.is_file():
         print(f"ERROR: main.py not found: {target}", file=sys.stderr)
         return 2
-
     original = target.read_text(encoding="utf-8")
     try:
         updated = upgrade(original)
-        _verify(updated, str(target))
-
+        ast.parse(updated, filename=str(target))
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", suffix=".py", dir=str(target.parent), delete=False) as tmp:
+            tmp.write(updated)
+            temp_path = Path(tmp.name)
+        try:
+            py_compile.compile(str(temp_path), doraise=True)
+        finally:
+            temp_path.unlink(missing_ok=True)
+            Path(str(temp_path) + "c").unlink(missing_ok=True)
         backup = target.with_name(target.name + ".stage1-backup")
         if not backup.exists():
             shutil.copy2(target, backup)
-
-        temp_target = target.with_name(target.name + ".stage1-tmp")
-        temp_target.write_text(updated, encoding="utf-8")
-        _verify(temp_target.read_text(encoding="utf-8"), str(temp_target))
-        os.replace(temp_target, target)
-
+        target.write_text(updated, encoding="utf-8")
+        # Final independent parse after write.
         py_compile.compile(str(target), doraise=True)
-        print(f"Updated {target}")
-        print("Installed the four self-contained helpers and wired checks 21–26.")
+        print(f"Updated: {target}")
+        print("Checks 1–26 registered; Stage 1 checks 21–26 integrated.")
         print(f"Backup: {backup}")
         return 0
     except Exception as exc:
-        print(f"ERROR: patch not applied: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"ERROR: upgrade not applied: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 
 
