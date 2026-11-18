@@ -232,54 +232,55 @@ def _six_page_and_brand(args, kwargs):
     return page, brand
 
 
-async def execute_recorded_action(*args, **kwargs):
-    result = await _six_previous_execute_recorded_action(*args, **kwargs)
-    action = _six_get_action(args, kwargs)
-    page, brand = _six_page_and_brand(args, kwargs)
-    if page is None:
+if "_six_previous_execute_recorded_action" in globals():
+    async def execute_recorded_action(*args, **kwargs):
+        result = await _six_previous_execute_recorded_action(*args, **kwargs)
+        action = _six_get_action(args, kwargs)
+        page, brand = _six_page_and_brand(args, kwargs)
+        if page is None:
+            return result
+        try:
+            if action in ("social_platform_visit", "meta_ad_library", "tiktok_ad_library"):
+                await page.keyboard.press("Escape")
+                await page.wait_for_timeout(250)
+                selectors = ['input[type="search"]', 'input[placeholder*="Search" i]', 'input[aria-label*="Search" i]', 'input[name="q"]', 'input[type="text"]']
+                target = None
+                for selector in selectors:
+                    candidate = page.locator(selector).filter(visible=True).first
+                    if await candidate.count() and await candidate.is_visible():
+                        target = candidate
+                        break
+                if target is not None and brand:
+                    await target.click()
+                    await target.fill("")
+                    for char in brand:
+                        await target.type(char, delay=55)
+                    await page.keyboard.press("Enter")
+                    await page.wait_for_timeout(3200)
+                    await page.evaluate("window.scrollBy({top:320,behavior:'smooth'})")
+            elif action in ("stage2_capture_evidence", "stage4_fulfillment_evidence", "stage5_retention_evidence", "stage6_referral_evidence"):
+                await page.evaluate("window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'})")
+                await page.wait_for_timeout(700)
+                for selector in ['input[type="email"]', 'input[name*="email" i]', 'input[placeholder*="email" i]']:
+                    candidate = page.locator(selector).filter(visible=True).first
+                    if await candidate.count() and await candidate.is_visible():
+                        await candidate.fill("audit-test@example.com")
+                        break
+            elif action == "stage_scorecard_summary":
+                scene = next((x for x in list(args) + list(kwargs.values()) if isinstance(x, dict)), {})
+                stage_key = str(scene.get("stage_key") or "stage1")
+                scores = scene.get("stage_scores") or []
+                score = next((x for x in scores if x.get("stage_key") == stage_key), {})
+                pct = int(score.get("score_pct", scene.get("score_pct", 0)) or 0)
+                issues = score.get("issues", scene.get("issues", []))
+                items = "".join("<li>" + str(x.get("plain_finding") or x.get("name") or "Confirmed issue") + "</li>" for x in issues)
+                markup = "<section id='__six_stage_scorecard' style='position:fixed;inset:0;z-index:2147483647;background:#101827;color:white;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:5vw;font:24px Arial;text-align:center'><h1>" + stage_key.replace("stage", "Stage ") + " readiness</h1><div style='font-size:76px;font-weight:800'>" + str(pct) + "%</div><p>85%+ scale benchmark</p><ul style='text-align:left;max-width:900px'>" + items + "</ul></section>"
+                await page.evaluate("""(markup) => { for (const id of ['__forensic_hud','__forensic_pointer']) { const e=document.querySelector('#'+id); if(e) e.style.display='none'; } document.querySelector('#__six_stage_scorecard')?.remove(); document.body.insertAdjacentHTML('beforeend', markup); }""", markup)
+                await page.wait_for_timeout(4500)
+                await page.evaluate("document.querySelector('#__six_stage_scorecard')?.remove()")
+        except Exception:
+            pass
         return result
-    try:
-        if action in ("social_platform_visit", "meta_ad_library", "tiktok_ad_library"):
-            await page.keyboard.press("Escape")
-            await page.wait_for_timeout(250)
-            selectors = ['input[type="search"]', 'input[placeholder*="Search" i]', 'input[aria-label*="Search" i]', 'input[name="q"]', 'input[type="text"]']
-            target = None
-            for selector in selectors:
-                candidate = page.locator(selector).filter(visible=True).first
-                if await candidate.count() and await candidate.is_visible():
-                    target = candidate
-                    break
-            if target is not None and brand:
-                await target.click()
-                await target.fill("")
-                for char in brand:
-                    await target.type(char, delay=55)
-                await page.keyboard.press("Enter")
-                await page.wait_for_timeout(3200)
-                await page.evaluate("window.scrollBy({top:320,behavior:'smooth'})")
-        elif action in ("stage2_capture_evidence", "stage4_fulfillment_evidence", "stage5_retention_evidence", "stage6_referral_evidence"):
-            await page.evaluate("window.scrollTo({top:document.body.scrollHeight,behavior:'smooth'})")
-            await page.wait_for_timeout(700)
-            for selector in ['input[type="email"]', 'input[name*="email" i]', 'input[placeholder*="email" i]']:
-                candidate = page.locator(selector).filter(visible=True).first
-                if await candidate.count() and await candidate.is_visible():
-                    await candidate.fill("audit-test@example.com")
-                    break
-        elif action == "stage_scorecard_summary":
-            scene = next((x for x in list(args) + list(kwargs.values()) if isinstance(x, dict)), {})
-            stage_key = str(scene.get("stage_key") or "stage1")
-            scores = scene.get("stage_scores") or []
-            score = next((x for x in scores if x.get("stage_key") == stage_key), {})
-            pct = int(score.get("score_pct", scene.get("score_pct", 0)) or 0)
-            issues = score.get("issues", scene.get("issues", []))
-            items = "".join("<li>" + str(x.get("plain_finding") or x.get("name") or "Confirmed issue") + "</li>" for x in issues)
-            markup = "<section id='__six_stage_scorecard' style='position:fixed;inset:0;z-index:2147483647;background:#101827;color:white;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:5vw;font:24px Arial;text-align:center'><h1>" + stage_key.replace("stage", "Stage ") + " readiness</h1><div style='font-size:76px;font-weight:800'>" + str(pct) + "%</div><p>85%+ scale benchmark</p><ul style='text-align:left;max-width:900px'>" + items + "</ul></section>"
-            await page.evaluate("""(markup) => { for (const id of ['__forensic_hud','__forensic_pointer']) { const e=document.querySelector('#'+id); if(e) e.style.display='none'; } document.querySelector('#__six_stage_scorecard')?.remove(); document.body.insertAdjacentHTML('beforeend', markup); }""", markup)
-            await page.wait_for_timeout(4500)
-            await page.evaluate("document.querySelector('#__six_stage_scorecard')?.remove()")
-    except Exception:
-        pass
-    return result
 
 
 def build_narration_script(t, scene, lang):
@@ -409,7 +410,7 @@ def _rename_function(source: str, old: str, new: str) -> str:
 
 def _ensure_functions(source: str) -> None:
     tree = ast.parse(source)
-    required = ("finalize_checks", "build_stops", "build_narration_script", "execute_recorded_action")
+    required = ("finalize_checks", "build_stops", "build_narration_script")
     missing = [name for name in required if _top_function(tree, name) is None]
     if missing:
         raise RuntimeError("main.py is missing required functions: " + ", ".join(missing))
@@ -421,7 +422,8 @@ def patch_source(source: str) -> str:
         return source
     _ensure_functions(source)
     for name in ("finalize_checks", "build_stops", "build_narration_script", "execute_recorded_action"):
-        source = _rename_function(source, name, "_six_previous_" + name)
+        if _top_function(ast.parse(source), name) is not None:
+            source = _rename_function(source, name, "_six_previous_" + name)
     source = source.replace("https://duckduckgo.com", "https://brave.com")
     injected = INJECTED.replace("__SIX_STAGE_GROUPS__", repr(STAGE_GROUPS))
     injected = injected.replace("__SIX_STAGE_META__", repr(CHECK_META))
