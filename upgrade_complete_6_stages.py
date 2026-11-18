@@ -295,7 +295,7 @@ def build_narration_script(t, scene, lang):
         finding = str(scene.get("plain_finding") or "")
         why = str(scene.get("why_it_matters") or "")
         return (finding + " " + why).strip()
-    return _six_previous_build_narration_script(t, scene, lang)
+    prev = globals().get("_six_previous_build_narration_script"); return prev(t, scene, lang) if callable(prev) else (str(scene.get("plain_finding") or "") + " " + str(scene.get("why_it_matters") or "")).strip()
 
 
 def _six_stop_id(stop):
@@ -410,7 +410,7 @@ def _rename_function(source: str, old: str, new: str) -> str:
 
 def _ensure_functions(source: str) -> None:
     tree = ast.parse(source)
-    required = ("finalize_checks", "build_stops", "build_narration_script")
+    required = ("finalize_checks", "build_stops")
     missing = [name for name in required if _top_function(tree, name) is None]
     if missing:
         raise RuntimeError("main.py is missing required functions: " + ", ".join(missing))
