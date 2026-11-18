@@ -13,6 +13,6 @@ COPY upgrade_stage1_visuals.py .
 COPY upgrade_stage2.py .
 COPY upgrade_complete_6_stages.py .
 RUN python upgrade_stage1.py && python upgrade_stage1_visuals.py && python upgrade_stage2.py
-RUN python -u upgrade_complete_6_stages.py || (python -c "import traceback, upgrade_complete_6_stages; upgrade_complete_6_stages.main()" ; exit 1)
+RUN python -u upgrade_complete_6_stages.py 2>&1
 
 CMD ["python", "main.py"]
