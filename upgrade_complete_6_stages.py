@@ -51,6 +51,11 @@ OPENERS = {
 INJECTED = r'''# SELF_CONTAINED_COMPLETE_6_STAGES_V1
 import inspect as _six_inspect
 
+_six_previous_finalize_checks = globals()["finalize_checks"]
+_six_previous_build_stops = globals()["build_stops"]
+_six_previous_build_narration_script = globals().get("build_narration_script")
+_six_previous_execute_recorded_action = globals().get("execute_recorded_action")
+
 _SIX_STAGE_GROUPS = __SIX_STAGE_GROUPS__
 _SIX_STAGE_META = __SIX_STAGE_META__
 _SIX_STAGE_LABELS = __SIX_STAGE_LABELS__
@@ -232,7 +237,7 @@ def _six_page_and_brand(args, kwargs):
     return page, brand
 
 
-if "_six_previous_execute_recorded_action" in globals():
+if callable(_six_previous_execute_recorded_action):
     async def execute_recorded_action(*args, **kwargs):
         result = await _six_previous_execute_recorded_action(*args, **kwargs)
         action = _six_get_action(args, kwargs)
@@ -422,9 +427,6 @@ def patch_source(source: str) -> str:
         ast.parse(source)
         return source
     _ensure_functions(source)
-    for name in ("finalize_checks", "build_stops", "build_narration_script", "execute_recorded_action"):
-        if _top_function(ast.parse(source), name) is not None:
-            source = _rename_function(source, name, "_six_previous_" + name)
     source = source.replace("https://duckduckgo.com", "https://brave.com")
     injected = INJECTED.replace("__SIX_STAGE_GROUPS__", repr(STAGE_GROUPS))
     injected = injected.replace("__SIX_STAGE_META__", repr(CHECK_META))
