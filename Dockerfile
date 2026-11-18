@@ -8,5 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN playwright install --with-deps chromium
 
 COPY main.py .
+COPY upgrade_stage1.py .
+RUN python upgrade_stage1.py
 
 CMD ["python", "main.py"]
