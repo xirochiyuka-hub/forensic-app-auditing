@@ -421,7 +421,7 @@ def upgrade(source: str) -> str:
     source = _add_dict_entries(source, "CHECK_NARRATION_OPENERS", OPENERS)
 
     # INSPECT_JS: move the existing JSON-LD capture before the H1 collection and expose it.
-        json_line = " const jsonLd=[...document.querySelectorAll('script[type=\"application/ld+json\"]')].map(s=>(s.textContent||'').trim()).filter(Boolean).slice(0,30);"
+    json_line = " const jsonLd=[...document.querySelectorAll('script[type=\"application/ld+json\"]')].map(s=>(s.textContent||'').trim()).filter(Boolean).slice(0,30);"
     headings_anchor = " const headings=[...document.querySelectorAll('h1')]"
     if json_line not in source:
         source = _replace_once(source, headings_anchor, json_line + "\n" + headings_anchor, "INSPECT_JS headings anchor")
