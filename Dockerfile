@@ -11,6 +11,7 @@ COPY main.py .
 COPY upgrade_stage1.py .
 COPY upgrade_stage1_visuals.py .
 COPY upgrade_stage2.py .
-RUN python upgrade_stage1.py && python upgrade_stage1_visuals.py && python upgrade_stage2.py
+COPY upgrade_complete_6_stages.py .
+RUN python upgrade_stage1.py && python upgrade_stage1_visuals.py && python upgrade_stage2.py && python upgrade_complete_6_stages.py
 
 CMD ["python", "main.py"]
