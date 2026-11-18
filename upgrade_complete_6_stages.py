@@ -393,7 +393,8 @@ for _six_name, _six_fn in list(globals().items()):
 
 
 def _top_function(tree: ast.AST, name: str):
-    return next((n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name), None)
+    matches = [n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
+    return matches[-1] if matches else None
 
 
 def _rename_function(source: str, old: str, new: str) -> str:
