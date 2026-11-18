@@ -435,11 +435,6 @@ def upgrade(source: str) -> str:
 
     # The self-contained helper calls now populate site_indexing_search and structured_data.
 
-    # Extend telemetry defaults without changing existing evidence keys.
-    source = _replace_once(source,
-        '        "indexing_search": {}, "structured_data": {}, "dns_authentication": {},',
-        '        "indexing_search": {}, "site_indexing_search": {}, "structured_data": {}, "dns_authentication": {},',
-        "site indexing telemetry default")
 
     # Add the six verdicts after the original 20 verdicts have been fully finalized.
     finalize_add = r'''
