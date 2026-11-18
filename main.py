@@ -37,6 +37,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlparse
+if Path(__file__).with_name("upgrade_stage1.py").exists() and "# SELF_CONTAINED_STAGE1_HELPERS_CHECKS_21_26" not in Path(__file__).read_text(encoding="utf-8"):
+    subprocess.run([sys.executable, str(Path(__file__).with_name("upgrade_stage1.py"))], check=True)
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 import httpx
 import uvicorn
