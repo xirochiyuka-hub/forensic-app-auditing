@@ -9,6 +9,7 @@ RUN playwright install --with-deps chromium
 
 COPY main.py .
 COPY upgrade_stage1.py .
-RUN python upgrade_stage1.py
+COPY upgrade_stage1_visuals.py .
+RUN python upgrade_stage1.py && python upgrade_stage1_visuals.py
 
 CMD ["python", "main.py"]
